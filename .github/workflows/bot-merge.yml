@@ -88,9 +88,10 @@ jobs:
             if(!updated){
               if(!bot) fail('behind: regenerate merge-back/forward');
               const comments=await github.paginate(github.rest.issues.listComments,{owner,repo,issue_number:pr.number});
-              const last=comments.filter(c=>c.user.type==='Bot'&&c.body==='@dependabot rebase').at(-1);
-              if(!last){await writer.rest.issues.createComment({owner,repo,issue_number:pr.number,body:'@dependabot rebase'});return;}
-              if(Date.now()-Date.parse(last.created_at)>=30*60*1000&&Date.parse(pr.updated_at)<=Date.parse(last.created_at))
+              const request='@dependabot rebase\n<!-- loom-rebase: '+head+' -->';
+              const last=comments.filter(c=>c.user.type==='Bot'&&c.body===request).at(-1);
+              if(!last){await writer.rest.issues.createComment({owner,repo,issue_number:pr.number,body:request});return;}
+              if(Date.now()-Date.parse(last.created_at)>=30*60*1000)
                 await writer.rest.pulls.updateBranch({owner,repo,pull_number:pr.number,expected_head_sha:head});
               fail('behind: wait for new head and new ci');
             }

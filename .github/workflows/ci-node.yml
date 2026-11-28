@@ -48,13 +48,20 @@ jobs:
           CANCELLED: ${{ inputs.fail-on-cancelled }}
         run: |
           python3 - <<'PY'
-          import os,re,json,pathlib,subprocess
+          import os,re,json,pathlib,subprocess,yaml
           assert os.environ['TESTS'] in ('real','none')
           assert os.environ['WARNINGS']=='true' and os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          def pinned(node):
+              if isinstance(node,dict):
+                  for key,value in node.items():
+                      if key=='uses':
+                          assert isinstance(value,str) and re.fullmatch(r'[^@]+@[0-9a-f]{40}',value), f'mobile or local uses forbidden: {value}'
+                      pinned(value)
+              elif isinstance(node,list):
+                  for value in node: pinned(value)
           for p in pathlib.Path('.github/workflows').glob('*'):
               if p.suffix not in ('.yml','.yaml'): continue
-              for ref in re.findall(r'^\s*(?:-\s*)?uses:\s*[\x22\x27]?([^\s\x22\x27#]+)',p.read_text(),re.M):
-                  assert re.fullmatch(r'[^@]+@[0-9a-f]{40}',ref), f'mobile or local uses forbidden: {p}: {ref}'
+              pinned(yaml.safe_load(p.read_text()))
           paths=json.loads(os.environ['PATHS'])
           assert isinstance(paths,list) and all(isinstance(p,str) and p for p in paths)
           before=os.environ['BEFORE']
