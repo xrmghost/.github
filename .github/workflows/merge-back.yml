@@ -19,11 +19,11 @@ permissions:
   contents: read
   actions: read
   pull-requests: read
-concurrency:
-  group: merge-dev-${{ github.repository }}
-  cancel-in-progress: false
 jobs:
   prepare:
+    concurrency:
+      group: merge-dev-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
@@ -40,7 +40,7 @@ jobs:
         with:
           script: |
             const {owner,repo}=context.repo, env=process.env;
-            const writer=require('@actions/github').getOctokit(env.APP_TOKEN);
+            const writer=new github.constructor({auth:env.APP_TOKEN});
             const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id:Number(env.RUN_ID)});
             if(run.event!=='push'||run.path!=='.github/workflows/ci.yml'||run.head_branch!==env.PROD||run.conclusion!=='success') throw Error('not a green production push');
             const {data:prod}=await github.rest.repos.getBranch({owner,repo,branch:env.PROD});

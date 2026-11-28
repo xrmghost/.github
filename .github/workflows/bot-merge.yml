@@ -23,11 +23,11 @@ permissions:
   checks: read
   pull-requests: read
   security-events: read
-concurrency:
-  group: merge-dev-${{ github.repository }}
-  cancel-in-progress: false
 jobs:
   merge:
+    concurrency:
+      group: merge-dev-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
@@ -44,12 +44,12 @@ jobs:
           PROD: ${{ inputs.production }}
           SERVICE_SHA: ${{ vars.LOOM_SERVICE_SHA }}
           PROJECTION: ${{ vars.CI_CERTIFIED }}
-          APP_SLUG: ${{ vars.BOT_MERGE_APP_SLUG }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
           APP_TOKEN: ${{ steps.app.outputs.token }}
         with:
           script: |
             const {owner,repo}=context.repo, env=process.env;
-            const writer=require('@actions/github').getOctokit(env.APP_TOKEN);
+            const writer=new github.constructor({auth:env.APP_TOKEN});
             const fail=message=>{throw new Error(message)};
             const sha=s=>/^[0-9a-f]{40}$/.test(s||'');
             const canon=x=>JSON.stringify(x,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
