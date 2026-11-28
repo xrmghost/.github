@@ -162,13 +162,17 @@ jobs:
               const attestation={schema:'ci-attestation.v1',wrapper:wrapper.blob,reusables:actual,options:options.sort((a,b)=>a.job.localeCompare(b.job)),gate_files:gates};
               if(digest(attestation)!==cert.attestation_digest||digest(cert.attestation)!==cert.attestation_digest||env.PROJECTION!==cert.attestation_digest) fail('security + configuration / ci-cert-stale: hotfix denied');
               const artifacts=await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{owner,repo,run_id:run.id});
-              const evidence=artifacts.filter(a=>a.name==='ci-evidence'&&!a.expired);
-              if(evidence.length!==1) fail('missing test evidence');
-              const zip=await github.rest.actions.downloadArtifact({owner,repo,artifact_id:evidence[0].id,archive_format:'zip'});
-              const data=await fetch(zip.url,{redirect:'follow'}); if(!data.ok) fail('artifact download failed');
-              const buf=Buffer.from(await data.arrayBuffer()); if(buf.length>1000000) fail('oversize evidence');
-              const evidenceJson=JSON.parse(require('child_process').execFileSync('python3',['-c','import sys,io,zipfile; z=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())); i=z.getinfo("ci-evidence.json"); assert i.file_size<10000; print(z.read(i).decode())'],{input:buf,encoding:'utf8'}));
-              if(evidenceJson.schema!=='ci-evidence.v1'||!Number.isInteger(evidenceJson.tests)||evidenceJson.tests<cert.tests_min) fail('security: test count below certification');
+              const evidence=artifacts.filter(a=>(a.name==='ci-evidence'||a.name.startsWith('ci-evidence-'))&&!a.expired);
+              if(!evidence.length) fail('missing test evidence');
+              let tests=0;
+              for(const artifact of evidence){
+                const zip=await github.rest.actions.downloadArtifact({owner,repo,artifact_id:artifact.id,archive_format:'zip'});
+                const buf=Buffer.from(zip.data); if(buf.length>1000000) fail('oversize evidence');
+                const evidenceJson=JSON.parse(require('child_process').execFileSync('python3',['-c','import sys,io,zipfile; z=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())); i=z.getinfo("ci-evidence.json"); assert i.file_size<10000; print(z.read(i).decode())'],{input:buf,encoding:'utf8'}));
+                if(evidenceJson.schema!=='ci-evidence.v1'||!Number.isInteger(evidenceJson.tests)||evidenceJson.tests<1) fail('security: invalid test count');
+                tests+=evidenceJson.tests;
+              }
+              if(tests<cert.tests_min) fail('security: test count below certification');
             }
             // Re-read both tips immediately before the SHA-conditioned, non-admin merge.
             pr=await get('pulls/'+pr.number);

@@ -21,6 +21,10 @@ on:
         description: JSON array of source prefixes; empty means always build
         type: string
         default: '[]'
+      evidence-name:
+        description: Use distinct ci-evidence-* names for multiple reusable calls
+        type: string
+        default: ci-evidence
 permissions:
   contents: read
 jobs:
@@ -87,7 +91,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ci-evidence
+          name: ${{ inputs.evidence-name }}
           path: ci-evidence.json
           retention-days: 7
   ci:
