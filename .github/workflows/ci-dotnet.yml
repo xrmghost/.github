@@ -1,0 +1,104 @@
+name: ci-dotnet
+on:
+  workflow_call:
+    inputs:
+      project:
+        type: string
+        default: .
+      dotnet-version:
+        type: string
+        default: 10.0.x
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        description: JSON array of source prefixes; empty means always build
+        type: string
+        default: '[]'
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.policy.outputs.build }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - id: policy
+        env:
+          PATHS: ${{ inputs.paths }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+        run: |
+          python3 - <<'PY'
+          import os,re,json,pathlib,subprocess
+          assert os.environ['TESTS'] in ('real','none'), 'tests must be real or none'
+          assert os.environ['WARNINGS']=='true', 'warnings-as-errors cannot be disabled'
+          assert os.environ['CANCELLED']=='true', 'fail-on-cancelled cannot be disabled'
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix not in ('.yml','.yaml'): continue
+              for ref in re.findall(r'^\s*(?:-\s*)?uses:\s*[\x22\x27]?([^\s\x22\x27#]+)',p.read_text(),re.M):
+                  assert re.fullmatch(r'[^@]+@[0-9a-f]{40}',ref), f'mobile or local uses forbidden: {p}: {ref}'
+          paths=json.loads(os.environ['PATHS'])
+          assert isinstance(paths,list) and all(isinstance(p,str) and p for p in paths)
+          before=os.environ['BEFORE']
+          changed=subprocess.check_output(['git','diff','--name-only',before,'HEAD'],text=True).splitlines() if before and set(before)!={'0'} else ['']
+          build=not paths or changed==[''] or any(f.startswith(tuple(paths)) for f in changed)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as o: o.write('build='+str(build).lower()+'\n')
+          PY
+  build:
+    needs: policy
+    if: needs.policy.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+      - env:
+          PROJECT: ${{ inputs.project }}
+        run: dotnet build "$PROJECT" -c Release -warnaserror
+      - if: inputs.tests == 'real'
+        env:
+          PROJECT: ${{ inputs.project }}
+        run: dotnet test "$PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/trx"
+      - name: Count executed tests (not skipped)
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib,json,xml.etree.ElementTree as E
+          n=0
+          for p in pathlib.Path(os.environ['RUNNER_TEMP'],'trx').glob('*.trx'):
+              for e in E.parse(p).iter():
+                  if e.tag.endswith('}UnitTestResult') and e.attrib.get('outcome') in ('Passed','Failed'): n+=1
+          assert os.environ['TESTS']!='real' or n>0, 'zero executed tests'
+          pathlib.Path('ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-evidence
+          path: ci-evidence.json
+          retention-days: 7
+  ci:
+    if: always()
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+          EXPECTED: ${{ needs.policy.outputs.build }}
+        run: |
+          test "$POLICY" = success
+          if test "$EXPECTED" = true; then test "$BUILD" = success; else test "$BUILD" = skipped; fi

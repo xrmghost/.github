@@ -1,0 +1,113 @@
+name: ci-node
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: .
+      node-version:
+        type: string
+        default: '22'
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        type: string
+        default: '[]'
+      test-command:
+        description: Must produce JUnit at junit.xml; failures must exit nonzero
+        type: string
+        default: npm test -- --reporter=junit --outputFile=junit.xml
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.policy.outputs.build }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - id: policy
+        env:
+          PATHS: ${{ inputs.paths }}
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+        run: |
+          python3 - <<'PY'
+          import os,re,json,pathlib,subprocess
+          assert os.environ['TESTS'] in ('real','none')
+          assert os.environ['WARNINGS']=='true' and os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix not in ('.yml','.yaml'): continue
+              for ref in re.findall(r'^\s*(?:-\s*)?uses:\s*[\x22\x27]?([^\s\x22\x27#]+)',p.read_text(),re.M):
+                  assert re.fullmatch(r'[^@]+@[0-9a-f]{40}',ref), f'mobile or local uses forbidden: {p}: {ref}'
+          paths=json.loads(os.environ['PATHS'])
+          assert isinstance(paths,list) and all(isinstance(p,str) and p for p in paths)
+          before=os.environ['BEFORE']
+          changed=subprocess.check_output(['git','diff','--name-only',before,'HEAD'],text=True).splitlines() if before and set(before)!={'0'} else ['']
+          build=not paths or changed==[''] or any(f.startswith(tuple(paths)) for f in changed)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as o: o.write('build='+str(build).lower()+'\n')
+          PY
+  build:
+    needs: policy
+    if: needs.policy.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ inputs.node-version }}
+      - run: npm ci
+      - name: Build and lint (warnings are errors)
+        env:
+          CI: 'true'
+          NODE_OPTIONS: --throw-deprecation
+        run: |
+          npm run build
+          npm run lint -- --max-warnings=0
+      - if: inputs.tests == 'real'
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: bash -e -o pipefail -c "$TEST_COMMAND"
+      - env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          python3 - <<'PY'
+          import os,json,pathlib,xml.etree.ElementTree as E
+          p=pathlib.Path('junit.xml')
+          cases=list(E.parse(p).iter('testcase')) if p.exists() else []
+          n=sum(1 for e in cases if e.find('skipped') is None)
+          assert not any(e.find('failure') is not None or e.find('error') is not None for e in cases), 'failing tests'
+          assert os.environ['TESTS']!='real' or n>0, 'zero executed tests'
+          pathlib.Path(os.environ['GITHUB_WORKSPACE'],'ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-evidence
+          path: ci-evidence.json
+          retention-days: 7
+  ci:
+    if: always()
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+          EXPECTED: ${{ needs.policy.outputs.build }}
+        run: |
+          test "$POLICY" = success
+          if test "$EXPECTED" = true; then test "$BUILD" = success; else test "$BUILD" = skipped; fi
