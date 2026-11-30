@@ -1,4 +1,4 @@
-"""D-21: separate repository writer and read-only service catalog token."""
+"""Separate repository writer and read-only service catalog token."""
 import copy
 import pathlib
 import re

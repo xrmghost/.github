@@ -56,10 +56,10 @@ jobs:
             try {await writer.rest.repos.merge({owner,repo,base:branch,head:dev.commit.sha,commit_message:'Merge development into merge-back candidate'});}
             catch(e){if(e.status!==409) throw e; conflict=true;}
             const existing=await github.paginate(github.rest.pulls.list,{owner,repo,base:env.DEV,head:owner+':'+branch,state:'open'});
-            const pr=existing[0]||(await writer.rest.pulls.create({owner,repo,base:env.DEV,head:branch,title:'Merge-back '+env.PROD+' → '+env.DEV,body:'## Changelog\nRientro del ramo di produzione.\n\nSource-SHA: '+prod.commit.sha})).data;
+            const pr=existing[0]||(await writer.rest.pulls.create({owner,repo,base:env.DEV,head:branch,title:'Merge-back '+env.PROD+' → '+env.DEV,body:'## Changelog\nMerge production changes back into development.\n\nSource-SHA: '+prod.commit.sha})).data;
             if(conflict){
               try {await writer.rest.issues.createLabel({owner,repo,name:'merge-back-conflict',color:'b60205'});} catch(e){if(e.status!==422) throw e;}
               await writer.rest.issues.addLabels({owner,repo,issue_number:pr.number,labels:['merge-back-conflict']});
-              core.setFailed('engineering: merge-back-conflict; Filippo, nessun candidato di rilascio');
+              core.setFailed('engineering: merge-back-conflict; no release candidate');
             }
             // CI triggered by App token; bot-merge checks fresh CI and ancestry before merge.

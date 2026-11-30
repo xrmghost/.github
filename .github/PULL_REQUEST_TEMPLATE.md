@@ -1,10 +1,10 @@
 ## Changelog
 
-<!-- Cambiamenti osservabili, destinatari e compatibilità. -->
+<!-- Observable changes, intended users, and compatibility. -->
 
-## Cura
+## Remediation
 
-- Classe e censimento:
-- Test che falliva prima:
-- Test di chiusura:
-- Misura:
+- Scope and inventory:
+- Previously failing test:
+- Acceptance tests:
+- Measurement:

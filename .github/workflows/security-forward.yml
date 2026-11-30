@@ -87,5 +87,5 @@ jobs:
           github-token: ${{ steps.app.outputs.token }}
           script: |
             const {owner,repo}=context.repo, env=process.env;
-            await github.rest.pulls.create({owner,repo,base:env.PROD,head:'bot/security-forward/'+env.SOURCE,title:'Security forward #'+env.NUMBER,body:'## Changelog\nInoltro della sola correzione di sicurezza.\n\nSource-PR: '+env.NUMBER+'\nSource-Merge: '+env.SOURCE});
+            await github.rest.pulls.create({owner,repo,base:env.PROD,head:'bot/security-forward/'+env.SOURCE,title:'Security forward #'+env.NUMBER,body:'## Changelog\nForward only the security fix.\n\nSource-PR: '+env.NUMBER+'\nSource-Merge: '+env.SOURCE});
             // bot-merge re-verifies provenance, exact patch and production CI certification.
