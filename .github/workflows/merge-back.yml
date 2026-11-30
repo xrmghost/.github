@@ -1,0 +1,65 @@
+name: merge-back
+# Caller: workflow_run of ci, from the repository DEFAULT branch.
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        type: number
+        required: true
+      development:
+        type: string
+        default: dev
+      production:
+        type: string
+        default: main
+    secrets:
+      BOT_MERGE_APP_KEY:
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  prepare:
+    concurrency:
+      group: merge-dev-${{ github.repository }}
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        id: app
+        with:
+          app-id: ${{ vars.BOT_MERGE_APP_ID }}
+          private-key: ${{ secrets.BOT_MERGE_APP_KEY }}
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          DEV: ${{ inputs.development }}
+          PROD: ${{ inputs.production }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          script: |
+            const {owner,repo}=context.repo, env=process.env;
+            const writer=new github.constructor({auth:env.APP_TOKEN});
+            const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id:Number(env.RUN_ID)});
+            if(run.event!=='push'||run.path!=='.github/workflows/ci.yml'||run.head_branch!==env.PROD||run.conclusion!=='success') throw Error('not a green production push');
+            const {data:prod}=await github.rest.repos.getBranch({owner,repo,branch:env.PROD});
+            const {data:dev}=await github.rest.repos.getBranch({owner,repo,branch:env.DEV});
+            if(prod.commit.sha!==run.head_sha) throw Error('stale production run');
+            const {data:relation}=await github.rest.repos.compareCommitsWithBasehead({owner,repo,basehead:`${prod.commit.sha}...${dev.commit.sha}`});
+            if(relation.behind_by===0) return;
+            const branch='bot/merge-back/'+prod.commit.sha;
+            try {await writer.rest.git.createRef({owner,repo,ref:'refs/heads/'+branch,sha:prod.commit.sha});}
+            catch(e){if(e.status!==422) throw e; const {data:r}=await github.rest.git.getRef({owner,repo,ref:'heads/'+branch}); if(r.object.sha!==prod.commit.sha) throw Error('existing branch: inspect existing PR, no overwrite');}
+            let conflict=false;
+            try {await writer.rest.repos.merge({owner,repo,base:branch,head:dev.commit.sha,commit_message:'Merge development into merge-back candidate'});}
+            catch(e){if(e.status!==409) throw e; conflict=true;}
+            const existing=await github.paginate(github.rest.pulls.list,{owner,repo,base:env.DEV,head:owner+':'+branch,state:'open'});
+            const pr=existing[0]||(await writer.rest.pulls.create({owner,repo,base:env.DEV,head:branch,title:'Merge-back '+env.PROD+' → '+env.DEV,body:'## Changelog\nMerge production changes back into development.\n\nSource-SHA: '+prod.commit.sha})).data;
+            if(conflict){
+              try {await writer.rest.issues.createLabel({owner,repo,name:'merge-back-conflict',color:'b60205'});} catch(e){if(e.status!==422) throw e;}
+              await writer.rest.issues.addLabels({owner,repo,issue_number:pr.number,labels:['merge-back-conflict']});
+              core.setFailed('engineering: merge-back-conflict; no release candidate');
+            }
+            // CI triggered by App token; bot-merge checks fresh CI and ancestry before merge.

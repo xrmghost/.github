@@ -1,0 +1,17 @@
+# Copy to .github/dependabot.yml; repeat for each real manifest directory.
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    groups:
+      compatible:
+        update-types: [patch, minor]
+    # Security updates keep targeting the default branch (GitHub behavior).
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly

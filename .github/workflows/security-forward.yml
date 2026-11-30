@@ -1,0 +1,91 @@
+name: security-forward
+# Only for repositories whose default/development branch differs from production.
+# Caller: workflow_run of ci on DEFAULT branch. No PR checkout, scripts or hooks.
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        type: number
+        required: true
+      development:
+        type: string
+        default: dev
+      production:
+        type: string
+        default: main
+    secrets:
+      BOT_MERGE_APP_KEY:
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  security-events: read
+concurrency:
+  group: security-forward-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        id: app
+        with:
+          app-id: ${{ vars.BOT_MERGE_APP_ID }}
+          private-key: ${{ secrets.BOT_MERGE_APP_KEY }}
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: source
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          DEV: ${{ inputs.development }}
+        with:
+          script: |
+            const {owner,repo}=context.repo;
+            const {data:run}=await github.rest.actions.getWorkflowRun({owner,repo,run_id:Number(process.env.RUN_ID)});
+            if(run.event!=='push'||run.path!=='.github/workflows/ci.yml'||run.head_branch!==process.env.DEV||run.conclusion!=='success') throw Error('not a green development push');
+            const {data:branch}=await github.rest.repos.getBranch({owner,repo,branch:process.env.DEV});
+            if(branch.commit.sha!==run.head_sha) throw Error('stale development run');
+            const prs=await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit,{owner,repo,commit_sha:run.head_sha});
+            const source=prs.filter(p=>p.merged_at&&p.merge_commit_sha===run.head_sha&&p.base.ref===process.env.DEV&&p.user.login==='dependabot[bot]');
+            if(source.length!==1) return;
+            const pr=source[0], commits=await github.paginate(github.rest.pulls.listCommits,{owner,repo,pull_number:pr.number});
+            const changes=commits.filter(c=>c.commit.message.includes('updated-dependencies:'));
+            const types=changes.flatMap(c=>[...c.commit.message.matchAll(/update-type:\s*(\S+)/g)].map(m=>m[1]));
+            if(!changes.length||changes.some(c=>!c.commit.verification.verified||c.committer?.login!=='dependabot[bot]')||!types.length||types.some(t=>!['version-update:semver-patch','version-update:semver-minor'].includes(t))) throw Error('major or unknown: human security review');
+            const names=changes.flatMap(c=>[...c.commit.message.matchAll(/dependency-name:\s*["']?([^\n"']+)/g)].map(m=>m[1].trim()));
+            const alerts=await github.paginate('GET /repos/{owner}/{repo}/dependabot/alerts',{owner,repo});
+            const files=await github.paginate(github.rest.pulls.listFiles,{owner,repo,pull_number:pr.number});
+            if(!alerts.some(a=>['open','fixed'].includes(a.state)&&names.includes(a.dependency.package.name)&&files.some(f=>f.filename===a.dependency.manifest_path))) return;
+            core.setOutput('sha',run.head_sha); core.setOutput('number',pr.number);
+      - if: steps.source.outputs.sha != ''
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.production }}
+          fetch-depth: 0
+          persist-credentials: false
+      - if: steps.source.outputs.sha != ''
+        name: Cherry-pick only the validated merge, never run source code
+        env:
+          SOURCE: ${{ steps.source.outputs.sha }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          git config user.name 'xrmghost-automerge[bot]'
+          git config user.email 'xrmghost-automerge[bot]@users.noreply.github.com'
+          git switch -c "bot/security-forward/$SOURCE"
+          test "$(git rev-list --parents -n 1 "$SOURCE" | wc -w)" = 3
+          git -c core.hooksPath=/dev/null cherry-pick -m 1 "$SOURCE"
+          HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)"
+          echo "::add-mask::$HEADER"
+          git -c "http.https://github.com/.extraheader=$HEADER" push origin "HEAD:refs/heads/bot/security-forward/$SOURCE"
+      - if: steps.source.outputs.sha != ''
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          SOURCE: ${{ steps.source.outputs.sha }}
+          NUMBER: ${{ steps.source.outputs.number }}
+          PROD: ${{ inputs.production }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const {owner,repo}=context.repo, env=process.env;
+            await github.rest.pulls.create({owner,repo,base:env.PROD,head:'bot/security-forward/'+env.SOURCE,title:'Security forward #'+env.NUMBER,body:'## Changelog\nForward only the security fix.\n\nSource-PR: '+env.NUMBER+'\nSource-Merge: '+env.SOURCE});
+            // bot-merge re-verifies provenance, exact patch and production CI certification.
