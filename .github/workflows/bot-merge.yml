@@ -36,7 +36,17 @@ jobs:
           app-id: ${{ vars.BOT_MERGE_APP_ID }}
           private-key: ${{ secrets.BOT_MERGE_APP_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }},loom
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        id: catalog
+        with:
+          app-id: ${{ vars.BOT_MERGE_APP_ID }}
+          private-key: ${{ secrets.BOT_MERGE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: loom
+          permission-contents: read
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
         env:
           RUN_ID: ${{ inputs.run-id }}
@@ -46,17 +56,20 @@ jobs:
           PROJECTION: ${{ vars.CI_CERTIFIED }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           APP_TOKEN: ${{ steps.app.outputs.token }}
+          CATALOG_TOKEN: ${{ steps.catalog.outputs.token }}
         with:
           script: |
             const {owner,repo}=context.repo, env=process.env;
-            const writer=new github.constructor({auth:env.APP_TOKEN});
+             const writer=new github.constructor({auth:env.APP_TOKEN});
+             const catalogReader=new github.constructor({auth:env.CATALOG_TOKEN});
             const fail=message=>{throw new Error(message)};
             const sha=s=>/^[0-9a-f]{40}$/.test(s||'');
             const canon=x=>JSON.stringify(x,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
             const digest=x=>require('crypto').createHash('sha256').update(canon(x)).digest('hex');
             const get=async path=>(await github.request('GET /repos/{owner}/{repo}/'+path,{owner,repo})).data;
             const content=async(path,ref,r=repo)=>{
-              const {data}=await (r===repo?github:writer).rest.repos.getContent({owner,repo:r,path,ref});
+              if(r!==repo&&r!=='.github') fail('unauthorized content repository');
+              const {data}=await github.rest.repos.getContent({owner,repo:r,path,ref});
               if(Array.isArray(data)||data.type!=='file'||data.encoding!=='base64') fail('missing file '+path);
               return {blob:data.sha,text:Buffer.from(data.content,'base64').toString()};
             };
@@ -136,7 +149,9 @@ jobs:
             }
             if(security){
               if(!sha(env.SERVICE_SHA)) fail('configuration / ci-cert-stale: service SHA missing');
-              const catalog=JSON.parse((await content('catalog/repos.json',env.SERVICE_SHA,'loom')).text);
+              const {data:catalogFile}=await catalogReader.rest.repos.getContent({owner,repo:'loom',path:'catalog/repos.json',ref:env.SERVICE_SHA});
+              if(catalogFile.type!=='file'||catalogFile.encoding!=='base64') fail('missing catalog');
+              const catalog=JSON.parse(Buffer.from(catalogFile.content,'base64').toString());
               const entry=catalog.repos.find(r=>r.name===repo), cert=entry?.ci_certified;
               if(!cert?.value||!cert.attestation||!cert.attestation_digest||!Number.isInteger(cert.tests_min)||cert.tests_min<1) fail('security: not certified');
               const wrapper=await content('.github/workflows/ci.yml',head);
