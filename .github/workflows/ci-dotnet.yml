@@ -71,11 +71,40 @@ jobs:
     needs: policy
     if: needs.policy.outputs.build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: ${{ inputs.dotnet-version }}
+      - name: Authenticate caller GitHub Packages sources for this job
+        env:
+          NUGET_TOKEN: ${{ github.token }}
+          NUGET_USER: ${{ github.actor }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib,urllib.parse,xml.etree.ElementTree as E
+          sources={}
+          for config in pathlib.Path('.').rglob('*'):
+              if config.name.lower()!='nuget.config' or '.git' in config.parts: continue
+              for source in E.parse(config).findall('./packageSources/add'):
+                  key,url=source.get('key',''),source.get('value','')
+                  sources.setdefault(key,set()).add(url)
+          def github_feed(url):
+              u=urllib.parse.urlsplit(url)
+              return u.scheme=='https' and u.hostname=='nuget.pkg.github.com' and not u.username and not u.password and u.port in (None,443)
+          credentials=[]
+          for key,urls in sorted(sources.items()):
+              if not any(github_feed(url) for url in urls): continue
+              assert all(github_feed(url) for url in urls), 'ambiguous package source name'
+              assert key and not any(c in key for c in '\r\n='), 'invalid package source name'
+              credentials.append(f'NuGetPackageSourceCredentials_{key}=Username={os.environ["NUGET_USER"]};Password={os.environ["NUGET_TOKEN"]};ValidAuthenticationTypes=Basic\n')
+          # Runner-owned environment file only; repository configs remain unchanged.
+          with open(os.environ['GITHUB_ENV'],'a') as runner_env:
+              runner_env.writelines(credentials)
+          PY
       - env:
           PROJECT: ${{ inputs.project }}
         run: dotnet build "$PROJECT" -c Release -warnaserror
