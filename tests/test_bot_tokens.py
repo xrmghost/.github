@@ -22,6 +22,7 @@ def validate(workflow):
         assert tokens[name]['owner'] == '${{ github.repository_owner }}'
     consumers = [s for s in steps if 'steps.catalog.outputs.token' in str(s)]
     assert len(consumers) == 1
+    assert sum(str(s).count('steps.catalog.outputs.token') for s in steps) == 1
     step = consumers[0]
     assert step['env']['CATALOG_TOKEN'] == '${{ steps.catalog.outputs.token }}'
     script = step['with']['script']
@@ -50,6 +51,13 @@ class TokenBoundaryTests(unittest.TestCase):
             next(s for s in changed['jobs']['merge']['steps'] if s.get('id') == token)['with'][key] = value
             with self.subTest(token=token, key=key), self.assertRaises(AssertionError):
                 validate(changed)
+
+    def test_reject_other_catalog_token_use(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        script_step = workflow['jobs']['merge']['steps'][-1]
+        script_step['env']['APP_TOKEN'] = '${{ steps.catalog.outputs.token }}'
+        with self.assertRaises(AssertionError):
+            validate(workflow)
 
 
 if __name__ == '__main__':
