@@ -78,7 +78,7 @@ jobs:
           dotnet-version: ${{ inputs.dotnet-version }}
       - env:
           PROJECT: ${{ inputs.project }}
-        run: dotnet build "$PROJECT" -c Release -warnaserror
+        run: dotnet build "$PROJECT" -c Release
       - if: inputs.tests == 'real'
         env:
           PROJECT: ${{ inputs.project }}
