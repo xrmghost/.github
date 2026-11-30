@@ -23,6 +23,7 @@ jobs:
   prepare:
     concurrency:
       group: merge-dev-${{ github.repository }}
+      queue: max
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:

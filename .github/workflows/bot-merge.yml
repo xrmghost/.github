@@ -27,6 +27,8 @@ jobs:
   merge:
     concurrency:
       group: merge-dev-${{ github.repository }}
+      # Keep all pending runs (up to GitHub's 100-run limit), not only the last.
+      queue: max
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
