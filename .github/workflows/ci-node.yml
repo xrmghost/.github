@@ -12,6 +12,10 @@ on:
         description: npm or pnpm; empty detects the sole lockfile in directory (ambiguity fails)
         type: string
         default: ''
+      build-env:
+        description: JSON object of non-secret build/lint environment variables; CI and NODE_OPTIONS remain enforced
+        type: string
+        default: '{}'
       tests:
         type: string
         default: real
@@ -125,13 +129,17 @@ jobs:
           CI: 'true'
           NODE_OPTIONS: --throw-deprecation
           PACKAGE_MANAGER: ${{ steps.manager.outputs.name }}
+          BUILD_ENV: ${{ inputs.build-env }}
         run: |
-          "$PACKAGE_MANAGER" run build
-          if test "$PACKAGE_MANAGER" = pnpm; then
-            pnpm run lint --max-warnings=0
-          else
-            npm run lint -- --max-warnings=0
-          fi
+          python3 - <<'PY'
+          import json,os,subprocess
+          extra=json.loads(os.environ['BUILD_ENV'])
+          assert isinstance(extra,dict) and all(isinstance(k,str) and isinstance(v,str) for k,v in extra.items()), 'build-env must be a JSON object of strings'
+          env={**os.environ,**extra,'CI':'true','NODE_OPTIONS':'--throw-deprecation'}
+          manager=os.environ['PACKAGE_MANAGER']
+          subprocess.run([manager,'run','build'],check=True,env=env)
+          subprocess.run([manager,'run','lint',*(['--'] if manager=='npm' else []),'--max-warnings=0'],check=True,env=env)
+          PY
       - if: inputs.tests == 'real'
         env:
           TEST_COMMAND: ${{ inputs.test-command }}

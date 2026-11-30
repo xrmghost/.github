@@ -29,10 +29,12 @@ class NodeManagerTests(unittest.TestCase):
         self.directory = self.root / 'nested'
         self.directory.mkdir()
         self.env = {**os.environ, 'GITHUB_OUTPUT': str(self.root / 'outputs'),
-                    'GITHUB_WORKSPACE': str(self.root), 'CALLS': str(self.root / 'calls')}
+                    'GITHUB_WORKSPACE': str(self.root), 'CALLS': str(self.root / 'calls'), 'BUILD_ENV': '{}'}
         for manager in ('npm', 'pnpm'):
             stub = self.root / manager
-            stub.write_text('#!/bin/bash\necho "$(basename "$0") $*" >> "$CALLS"\nexit "${FAIL:-0}"\n')
+            stub.write_text('#!/bin/bash\necho "$(basename "$0") $*" >> "$CALLS"\n'
+                            'if test -n "${BUILD_CALLS:-}"; then echo "$CI|$NODE_OPTIONS|$EXAMPLE" >> "$BUILD_CALLS"; fi\n'
+                            'exit "${FAIL:-0}"\n')
             stub.chmod(0o755)
         self.env['PATH'] = str(self.root) + os.pathsep + self.env['PATH']
 
@@ -89,6 +91,16 @@ class NodeManagerTests(unittest.TestCase):
                     self.run_step(step, False, FAIL='9', TEST_COMMAND='', **env)
                 self.run_step(self.test, False, TEST_COMMAND='exit 7', **env)
                 self.run_step(self.test, TEST_COMMAND='test "$PACKAGE_MANAGER" = ' + manager, **env)
+
+    def test_build_environment_cannot_weaken_warning_gates(self):
+        output = self.root / 'build-env'
+        for manager in ('npm', 'pnpm'):
+            output.unlink(missing_ok=True)
+            self.run_step(self.build, PACKAGE_MANAGER=manager, BUILD_CALLS=str(output),
+                          BUILD_ENV=json.dumps({'EXAMPLE': 'https://example.test', 'CI': 'false', 'NODE_OPTIONS': ''}))
+            self.assertEqual(output.read_text().splitlines(), ['true|--throw-deprecation|https://example.test'] * 2)
+            for invalid in ('[]', '{"EXAMPLE": 1}', 'not json'):
+                self.run_step(self.build, False, PACKAGE_MANAGER=manager, BUILD_ENV=invalid)
 
     def test_shared_evidence_gate(self):
         for manager in ('npm', 'pnpm'):
