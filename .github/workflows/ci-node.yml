@@ -8,6 +8,14 @@ on:
       node-version:
         type: string
         default: '22'
+      package-manager:
+        description: npm or pnpm; empty detects the sole lockfile in directory (ambiguity fails)
+        type: string
+        default: ''
+      build-env:
+        description: JSON object of non-secret build/lint environment variables; CI and NODE_OPTIONS remain enforced
+        type: string
+        default: '{}'
       tests:
         type: string
         default: real
@@ -21,9 +29,9 @@ on:
         type: string
         default: '[]'
       test-command:
-        description: Must produce JUnit at junit.xml; failures must exit nonzero
+        description: Must produce junit.xml and exit nonzero on failure; empty uses the selected manager with JUnit arguments
         type: string
-        default: npm test -- --reporter=junit --outputFile=junit.xml
+        default: ''
       evidence-name:
         description: Use distinct ci-evidence-* names for multiple reusable calls
         type: string
@@ -81,18 +89,69 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ inputs.node-version }}
-      - run: npm ci
+      - name: Select package manager (fail closed)
+        id: manager
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib
+          manager=os.environ['PACKAGE_MANAGER']
+          locks={'npm':pathlib.Path('package-lock.json').is_file(), 'pnpm':pathlib.Path('pnpm-lock.yaml').is_file()}
+          assert manager in ('','npm','pnpm'), 'package-manager must be npm or pnpm'
+          if not manager:
+              assert sum(locks.values())==1, 'Expected exactly one lockfile in directory; set package-manager explicitly for ambiguous lockfiles'
+              manager=next(name for name,exists in locks.items() if exists)
+          assert locks[manager], f'Missing lockfile for selected package manager: {manager}'
+          package=json.loads(pathlib.Path('package.json').read_text())
+          version='' if package.get('packageManager','').startswith('pnpm@') else '10'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              output.write(f'name={manager}\npnpm-version={version}\n')
+          PY
+      - name: Setup pnpm
+        if: steps.manager.outputs.name == 'pnpm'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          package_json_file: ${{ inputs.directory }}/package.json
+          version: ${{ steps.manager.outputs.pnpm-version }}
+          run_install: false
+      - name: Install locked dependencies
+        env:
+          PACKAGE_MANAGER: ${{ steps.manager.outputs.name }}
+        run: |
+          if test "$PACKAGE_MANAGER" = pnpm; then
+            pnpm install --frozen-lockfile
+          else
+            npm ci
+          fi
       - name: Build and lint (warnings are errors)
         env:
           CI: 'true'
           NODE_OPTIONS: --throw-deprecation
+          PACKAGE_MANAGER: ${{ steps.manager.outputs.name }}
+          BUILD_ENV: ${{ inputs.build-env }}
         run: |
-          npm run build
-          npm run lint -- --max-warnings=0
+          python3 - <<'PY'
+          import json,os,subprocess
+          extra=json.loads(os.environ['BUILD_ENV'])
+          assert isinstance(extra,dict) and all(isinstance(k,str) and isinstance(v,str) for k,v in extra.items()), 'build-env must be a JSON object of strings'
+          env={**os.environ,**extra,'CI':'true','NODE_OPTIONS':'--throw-deprecation'}
+          manager=os.environ['PACKAGE_MANAGER']
+          subprocess.run([manager,'run','build'],check=True,env=env)
+          subprocess.run([manager,'run','lint',*(['--'] if manager=='npm' else []),'--max-warnings=0'],check=True,env=env)
+          PY
       - if: inputs.tests == 'real'
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
-        run: bash -e -o pipefail -c "$TEST_COMMAND"
+          PACKAGE_MANAGER: ${{ steps.manager.outputs.name }}
+        run: |
+          if test -n "$TEST_COMMAND"; then
+            bash -e -o pipefail -c "$TEST_COMMAND"
+          elif test "$PACKAGE_MANAGER" = pnpm; then
+            pnpm test --reporter=junit --outputFile=junit.xml
+          else
+            npm test -- --reporter=junit --outputFile=junit.xml
+          fi
       - env:
           TESTS: ${{ inputs.tests }}
         run: |
