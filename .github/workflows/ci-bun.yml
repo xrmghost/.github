@@ -67,7 +67,6 @@ jobs:
         working-directory: ${{ inputs.directory }}
     env:
       CI: 'true'
-      NODE_OPTIONS: --throw-deprecation
       NO_COLOR: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -92,6 +91,8 @@ jobs:
       - name: Install frozen dependencies
         run: bun install --frozen-lockfile
       - name: Strict build and lint
+        env:
+          NODE_OPTIONS: --throw-deprecation
         run: |
           python3 - <<'PY'
           import re,subprocess
@@ -104,6 +105,8 @@ jobs:
           PY
       - name: Execute finite Bun tests with JUnit reporter
         timeout-minutes: 15
+        env:
+          NODE_OPTIONS: --throw-deprecation
         run: |
           rm -f junit.xml
           bun test --timeout 10000 --reporter=junit --reporter-outfile=junit.xml
