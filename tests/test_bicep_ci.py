@@ -16,7 +16,7 @@ class BicepCI(unittest.TestCase):
         step = next(s for s in WORKFLOW['jobs']['build']['steps'] if s.get('name') == 'Lint and build with warnings as errors')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            stub = root / 'az'
+            stub = root / 'bicep'
             stub.write_text('#!/bin/bash\nif test "${WARN:-}" = yes; then echo "Warning no-unused-params: new warning"; fi\nwhile test "$#" -gt 0; do if test "$1" = --outfile; then echo "{}" > "$2"; fi; shift; done\nexit "${FAIL:-0}"\n')
             stub.chmod(0o755)
             def run(good=True, **extra):

@@ -112,7 +112,9 @@ jobs:
       - name: Install pinned Bicep compiler on the runner
         env:
           VERSION: ${{ inputs.bicep-version }}
-        run: az bicep install --version "$VERSION"
+        run: |
+          az bicep install --version "$VERSION"
+          echo "${AZURE_CONFIG_DIR:-$HOME/.azure}/bin" >> "$GITHUB_PATH"
       - name: Lint and build with warnings as errors
         env:
           BICEP_OUTPUT: ${{ runner.temp }}/bicep-output
@@ -129,7 +131,7 @@ jobs:
           for i,f in enumerate(json.loads(os.environ['FILES'])):
               dest=output/f'{i}.json'
               # Build runs the core analyzer as well as type checking. Any diagnostic warning fails.
-              result=subprocess.run(['az','bicep','build','--file',f,'--outfile',str(dest)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              result=subprocess.run(['bicep','build',f,'--outfile',str(dest)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
               print(result.stdout,end='')
               assert result.returncode==0, f'Bicep build failed: {f}'
               assert not re.search(r'(?im)\bwarning\b',result.stdout), f'Bicep warning: {f}'
