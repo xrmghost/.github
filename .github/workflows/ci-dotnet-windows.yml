@@ -1,0 +1,180 @@
+name: ci-dotnet-windows
+on:
+  workflow_call:
+    inputs:
+      project:
+        type: string
+        default: .
+      dotnet-version:
+        type: string
+        default: 10.0.x
+      frameworks:
+        description: Explicit JSON array of target frameworks, including net472 etc. when required
+        type: string
+        required: true
+      cmake-source:
+        description: Optional native source directory; requires CTest tests for both architectures
+        type: string
+        default: ''
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        type: string
+        default: '[]'
+      tests-min:
+        type: number
+        default: 1
+      evidence-name:
+        type: string
+        default: ci-evidence
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Validate caller gates and immutable references
+        env:
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+          MINIMUM: ${{ inputs.tests-min }}
+          FRAMEWORKS: ${{ inputs.frameworks }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re,yaml
+          assert os.environ['TESTS']=='real', 'real tests are required'
+          assert os.environ['WARNINGS']==os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          assert float(os.environ['MINIMUM']).is_integer() and int(float(os.environ['MINIMUM']))>0
+          fs=json.loads(os.environ['FRAMEWORKS'])
+          assert isinstance(fs,list) and fs and len(fs)==len(set(fs)) and all(isinstance(f,str) and re.fullmatch(r'net[0-9][0-9a-z.\-]*',f) for f in fs), 'explicit target frameworks required'
+          assert json.loads(os.environ['PATHS'])==[], 'path filtering is not supported: always validate'
+          def pinned(node):
+              if isinstance(node,dict):
+                  for key,value in node.items():
+                      if key=='uses':
+                          assert isinstance(value,str) and re.fullmatch(r'[^@]+@[0-9a-f]{40}',value), f'mobile or local uses forbidden: {value}'
+                      pinned(value)
+              elif isinstance(node,list):
+                  for value in node: pinned(value)
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix in ('.yml','.yaml'): pinned(yaml.safe_load(p.read_text()))
+          PY
+  build:
+    needs: policy
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+      - name: Authenticate caller GitHub Packages sources for this job
+        shell: bash
+        env:
+          NUGET_TOKEN: ${{ github.token }}
+          NUGET_USER: ${{ github.actor }}
+        run: |
+          python - <<'PY'
+          import os,pathlib,urllib.parse,xml.etree.ElementTree as E
+          sources={}
+          for config in pathlib.Path('.').rglob('*'):
+              if config.name.lower()!='nuget.config' or '.git' in config.parts: continue
+              for source in E.parse(config).findall('./packageSources/add'):
+                  sources.setdefault(source.get('key',''),set()).add(source.get('value',''))
+          def github_feed(url):
+              u=urllib.parse.urlsplit(url)
+              return u.scheme=='https' and u.hostname=='nuget.pkg.github.com' and not u.username and not u.password and u.port in (None,443)
+          credentials=[]
+          for key,urls in sorted(sources.items()):
+              if not any(github_feed(url) for url in urls): continue
+              assert all(github_feed(url) for url in urls), 'ambiguous package source name'
+              assert key and not any(c in key for c in '\r\n='), 'invalid package source name'
+              credentials.append(f'NuGetPackageSourceCredentials_{key}=Username={os.environ["NUGET_USER"]};Password={os.environ["NUGET_TOKEN"]};ValidAuthenticationTypes=Basic\n')
+          with open(os.environ['GITHUB_ENV'],'a') as runner_env: runner_env.writelines(credentials)
+          PY
+      - name: Strict native and managed builds and architecture-specific tests
+        shell: pwsh
+        env:
+          PROJECT: ${{ inputs.project }}
+          FRAMEWORKS: ${{ inputs.frameworks }}
+          CMAKE_SOURCE: ${{ inputs.cmake-source }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Checked([string]$Command, [string[]]$Arguments) {
+            & $Command @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Command failed: $LASTEXITCODE" }
+          }
+          $frameworks = @($env:FRAMEWORKS | ConvertFrom-Json)
+          foreach ($arch in @('x86','x64')) {
+            if ($env:CMAKE_SOURCE) {
+              $native = Join-Path $env:RUNNER_TEMP "native-$arch"
+              $generatorArch = if ($arch -eq 'x86') { 'Win32' } else { 'x64' }
+              Checked 'cmake' @('-S',$env:CMAKE_SOURCE,'-B',$native,'-A',$generatorArch,'-Werror=dev','-Werror=deprecated','-DCMAKE_COMPILE_WARNING_AS_ERROR=ON','-DCMAKE_C_FLAGS=/W4 /WX','-DCMAKE_CXX_FLAGS=/W4 /WX')
+              Checked 'cmake' @('--build',$native,'--config','Release','--','/warnAsError')
+              Checked 'ctest' @('--test-dir',$native,'-C','Release','--no-tests=error','--output-on-failure','--output-junit',"$env:RUNNER_TEMP/native-$arch.xml")
+            }
+            foreach ($framework in $frameworks) {
+              Checked 'dotnet' @('build',$env:PROJECT,'-c','Release','-f',$framework,"-p:Platform=$arch",'-warnaserror','-p:TreatWarningsAsErrors=true')
+              Checked 'dotnet' @('test',$env:PROJECT,'-c','Release','-f',$framework,"-p:Platform=$arch",'--no-build','--logger','trx','--results-directory',"$env:RUNNER_TEMP/trx-$arch-$framework",'--',"RunConfiguration.TargetPlatform=$arch")
+            }
+          }
+      - name: Count successful executed tests in every lane
+        shell: bash
+        env:
+          FRAMEWORKS: ${{ inputs.frameworks }}
+          CMAKE_SOURCE: ${{ inputs.cmake-source }}
+          MINIMUM: ${{ inputs.tests-min }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,xml.etree.ElementTree as E
+          root=pathlib.Path(os.environ['RUNNER_TEMP']); lanes={}
+          for arch in ('x86','x64'):
+              for framework in json.loads(os.environ['FRAMEWORKS']):
+                  results=[e for p in (root/f'trx-{arch}-{framework}').glob('*.trx') for e in E.parse(p).iter() if e.tag.endswith('}UnitTestResult')]
+                  assert not any(e.get('outcome') not in ('Passed','NotExecuted') for e in results), 'unsuccessful managed tests'
+                  n=sum(e.get('outcome')=='Passed' for e in results)
+                  assert n>0, f'zero executed managed tests: {arch}/{framework}'
+                  lanes[f'{arch}/{framework}']=n
+              if os.environ['CMAKE_SOURCE']:
+                  cases=list(E.parse(root/f'native-{arch}.xml').iter('testcase'))
+                  assert not any(e.find('failure') is not None or e.find('error') is not None for e in cases)
+                  n=sum(e.find('skipped') is None for e in cases)
+                  assert n>0, f'zero executed native tests: {arch}'
+                  lanes[f'{arch}/native']=n
+          n=sum(lanes.values())
+          assert n>=int(float(os.environ['MINIMUM'])), 'test count below minimum'
+          pathlib.Path('ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n,'lanes':lanes}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ inputs.evidence-name }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+  ci:
+    if: always()
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          test "$POLICY" = success
+          test "$BUILD" = success
