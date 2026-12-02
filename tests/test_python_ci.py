@@ -51,6 +51,8 @@ class PythonCI(unittest.TestCase):
         (self.root / 'manifest.json').write_text('{}')
         (self.root / 'schema.json').write_text('{"$ref":"https://invalid.example/schema"}')
         self.step(name, good=False, SCHEMAS=schemas)
+        (self.root / 'schema.json').write_text('{"$schema":"https://invalid.example/unknown-dialect"}')
+        self.step(name, good=False, SCHEMAS=schemas)
 
     def test_evidence(self):
         name = 'Count successful executed tests'

@@ -162,7 +162,8 @@ jobs:
                   elif isinstance(node,list):
                       for value in node: local(value)
               local(spec)
-              validator=jsonschema.validators.validator_for(spec)
+              validator=jsonschema.validators.validator_for(spec,default=None) if '$schema' in spec else jsonschema.Draft202012Validator
+              assert validator is not None, 'unsupported schema dialect'
               validator.check_schema(spec)
               validator(spec).validate(load(manifest))
           PY
