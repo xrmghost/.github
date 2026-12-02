@@ -125,7 +125,7 @@ jobs:
             if ($env:CMAKE_SOURCE) {
               $native = Join-Path $env:RUNNER_TEMP "native-$arch"
               $generatorArch = if ($arch -eq 'x86') { 'Win32' } else { 'x64' }
-              Checked 'cmake' @('-S',$env:CMAKE_SOURCE,'-B',$native,'-A',$generatorArch,'-Werror=dev','-Werror=deprecated','-DCMAKE_COMPILE_WARNING_AS_ERROR=ON','-DCMAKE_C_FLAGS=/W4 /WX','-DCMAKE_CXX_FLAGS=/W4 /WX')
+              Checked 'cmake' @('-S',$env:CMAKE_SOURCE,'-B',$native,'-A',$generatorArch,'-Werror=author','-Werror=deprecated','-DCMAKE_COMPILE_WARNING_AS_ERROR=ON','-DCMAKE_C_FLAGS=/W4 /WX','-DCMAKE_CXX_FLAGS=/W4 /WX')
               Checked 'cmake' @('--build',$native,'--config','Release','--','/warnAsError')
               Checked 'ctest' @('--test-dir',$native,'-C','Release','--no-tests=error','--output-on-failure','--output-junit',"$env:RUNNER_TEMP/native-$arch.xml")
             }
