@@ -1,0 +1,141 @@
+name: ci-bun
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: .
+      bun-version:
+        type: string
+        default: 1.4.4
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        type: string
+        default: '[]'
+      tests-min:
+        type: number
+        default: 1
+      evidence-name:
+        type: string
+        default: ci-evidence
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate caller gates and immutable references
+        env:
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+          MINIMUM: ${{ inputs.tests-min }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re,yaml
+          assert os.environ['TESTS']=='real', 'real tests are required'
+          assert os.environ['WARNINGS']==os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          assert float(os.environ['MINIMUM']).is_integer() and int(float(os.environ['MINIMUM']))>0
+          assert json.loads(os.environ['PATHS'])==[], 'path filtering is not supported: always validate'
+          def pinned(node):
+              if isinstance(node,dict):
+                  for key,value in node.items():
+                      if key=='uses':
+                          assert isinstance(value,str) and re.fullmatch(r'[^@]+@[0-9a-f]{40}',value), f'mobile or local uses forbidden: {value}'
+                      pinned(value)
+              elif isinstance(node,list):
+                  for value in node: pinned(value)
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix in ('.yml','.yaml'): pinned(yaml.safe_load(p.read_text()))
+          PY
+  build:
+    needs: policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    env:
+      CI: 'true'
+      NO_COLOR: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ inputs.bun-version }}
+      - name: Validate package manifest and lockfile
+        run: |
+          python3 - <<'PY'
+          import json,pathlib
+          def unique(pairs):
+              result={}
+              for key,value in pairs:
+                  assert key not in result, f'duplicate manifest key: {key}'
+                  result[key]=value
+              return result
+          package=json.loads(pathlib.Path('package.json').read_text(),object_pairs_hook=unique)
+          assert isinstance(package,dict) and isinstance(package.get('scripts'),dict)
+          assert all(isinstance(package['scripts'].get(k),str) and package['scripts'][k].strip() for k in ('build','lint')), 'build and lint scripts required'
+          assert sum(pathlib.Path(p).is_file() for p in ('bun.lock','bun.lockb'))==1, 'exactly one Bun lockfile required'
+          PY
+      - name: Install frozen dependencies
+        run: bun install --frozen-lockfile
+      - name: Strict build and lint
+        env:
+          NODE_OPTIONS: --throw-deprecation
+        run: |
+          python3 - <<'PY'
+          import re,subprocess
+          for command in (['bun','run','build'],['bun','run','lint','--max-warnings=0']):
+              result=subprocess.run(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              print(result.stdout,end='')
+              assert result.returncode==0, f'command failed: {command}'
+              text=re.sub(r'\x1b\[[0-9;]*m','',result.stdout)
+              assert not re.search(r'(?im)^\s*(?:warn(?:ing)?\b|.*\bwarning:)',text), 'build/lint warning'
+          PY
+      - name: Execute finite Bun tests with JUnit reporter
+        timeout-minutes: 15
+        env:
+          NODE_OPTIONS: --throw-deprecation
+        run: |
+          rm -f junit.xml
+          bun test --timeout 10000 --reporter=junit --reporter-outfile=junit.xml
+      - name: Count successful executed tests
+        env:
+          MINIMUM: ${{ inputs.tests-min }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,xml.etree.ElementTree as E
+          root=E.parse('junit.xml').getroot(); cases=list(root.iter('testcase'))
+          assert not any(e.tag in ('failure','error') or e.tag in ('testsuite','testsuites') and any(float(e.get(k,'0'))!=0 for k in ('failures','errors')) for e in root.iter()), 'failing report'
+          n=sum(e.find('skipped') is None for e in cases)
+          assert n>=int(float(os.environ['MINIMUM']))>0, 'zero tests or below minimum'
+          pathlib.Path(os.environ['GITHUB_WORKSPACE'],'ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ inputs.evidence-name }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+  ci:
+    if: always()
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          test "$POLICY" = success
+          test "$BUILD" = success
