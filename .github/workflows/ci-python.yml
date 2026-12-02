@@ -1,0 +1,206 @@
+name: ci-python
+on:
+  workflow_call:
+    inputs:
+      directory:
+        type: string
+        default: .
+      python-version:
+        type: string
+        default: '3.12'
+      package:
+        description: Build an isolated wheel, install it, and import the declared modules outside the checkout
+        type: boolean
+        default: false
+      import-modules:
+        type: string
+        default: '[]'
+      requirements:
+        description: Optional pinned test requirements file relative to directory
+        type: string
+        default: ''
+      test-command:
+        description: Finite fixture tests; must exit nonzero on failure and create junit.xml (unittest needs a JUnit runner)
+        type: string
+        default: python -I -W error -m pytest -W error --junitxml=junit.xml
+      manifest-schemas:
+        description: JSON map of manifest paths to local JSON Schema files, relative to directory
+        type: string
+        default: '{}'
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        type: string
+        default: '[]'
+      tests-min:
+        type: number
+        default: 1
+      evidence-name:
+        type: string
+        default: ci-evidence
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate caller gates and immutable references
+        env:
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+          MINIMUM: ${{ inputs.tests-min }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re,yaml
+          assert os.environ['TESTS']=='real', 'real fixture tests are required'
+          assert os.environ['WARNINGS']==os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          assert float(os.environ['MINIMUM']).is_integer() and int(float(os.environ['MINIMUM']))>0
+          assert json.loads(os.environ['PATHS'])==[], 'path filtering is not supported: always validate'
+          def pinned(node):
+              if isinstance(node,dict):
+                  for key,value in node.items():
+                      if key=='uses':
+                          assert isinstance(value,str) and re.fullmatch(r'[^@]+@[0-9a-f]{40}',value), f'mobile or local uses forbidden: {value}'
+                      pinned(value)
+              elif isinstance(node,list):
+                  for value in node: pinned(value)
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix in ('.yml','.yaml'): pinned(yaml.safe_load(p.read_text()))
+          PY
+  build:
+    needs: policy
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: Create isolated tool environment
+        run: |
+          python -m venv "$RUNNER_TEMP/ci-venv"
+          "$RUNNER_TEMP/ci-venv/bin/python" -m pip install build==1.2.2.post1 pytest==8.3.5 ruff==0.11.13 PyYAML==6.0.2 jsonschema==4.23.0
+          echo "$RUNNER_TEMP/ci-venv/bin" >> "$GITHUB_PATH"
+      - name: Install test dependencies and build/import isolated package
+        env:
+          REQUIREMENTS: ${{ inputs.requirements }}
+          PACKAGE: ${{ inputs.package }}
+          MODULES: ${{ inputs.import-modules }}
+        run: |
+          if test -n "$REQUIREMENTS"; then python -m pip install -r "$REQUIREMENTS"; fi
+          if test "$PACKAGE" = true; then
+            python -m build --wheel --outdir "$RUNNER_TEMP/ci-wheel"
+            python -m pip install "$RUNNER_TEMP"/ci-wheel/*.whl
+            python - <<'PY'
+          import json,os,re,subprocess
+          modules=json.loads(os.environ['MODULES'])
+          assert isinstance(modules,list) and modules and all(isinstance(m,str) and re.fullmatch(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*',m) for m in modules), 'declare import modules'
+          subprocess.run(['python','-I','-W','error','-c','import importlib; '+ '; '.join(f'importlib.import_module({m!r})' for m in modules)],cwd=os.environ['RUNNER_TEMP'],check=True)
+          PY
+          fi
+      - name: Strict Python and shell lint
+        run: |
+          ruff check --no-cache .
+          python - <<'PY'
+          import pathlib,subprocess
+          files=subprocess.check_output(['git','ls-files','-z','--','.'],text=True).split('\0')
+          for f in files:
+              if f and pathlib.Path(f).suffix in ('.sh','.bash'):
+                  subprocess.run(['shellcheck','--severity=style','--external-sources',f],check=True)
+          PY
+      - name: Validate YAML and JSON manifests fail closed
+        env:
+          SCHEMAS: ${{ inputs.manifest-schemas }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,subprocess,yaml,jsonschema
+          class UniqueLoader(yaml.SafeLoader): pass
+          def mapping(loader,node):
+              pairs=loader.construct_pairs(node,deep=True); result={}
+              for key,value in pairs:
+                  assert key not in result, f'duplicate YAML key: {key}'
+                  result[key]=value
+              return result
+          UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,mapping)
+          def unique(pairs):
+              result={}
+              for key,value in pairs:
+                  assert key not in result, f'duplicate JSON key: {key}'
+                  result[key]=value
+              return result
+          def load(p):
+              text=pathlib.Path(p).read_text()
+              value=json.loads(text,object_pairs_hook=unique,parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))) if str(p).endswith('.json') else yaml.load(text,Loader=UniqueLoader)
+              assert isinstance(value,(dict,list)), f'empty or scalar manifest: {p}'
+              return value
+          files=subprocess.check_output(['git','ls-files','-z','--','.'],text=True).split('\0')
+          for f in files:
+              if pathlib.Path(f).suffix in ('.yaml','.yml','.json'): load(f)
+          schemas=json.loads(os.environ['SCHEMAS'])
+          assert isinstance(schemas,dict)
+          for manifest,schema in schemas.items():
+              assert isinstance(schema,str), 'schema path required'
+              spec=load(schema)
+              # No remote references: fixture validation must work offline.
+              def local(node):
+                  if isinstance(node,dict):
+                      for key,value in node.items():
+                          if key in ('$ref','$dynamicRef'): assert isinstance(value,str) and value.startswith('#'), 'external schema references forbidden'
+                          local(value)
+                  elif isinstance(node,list):
+                      for value in node: local(value)
+              local(spec)
+              validator=jsonschema.validators.validator_for(spec)
+              validator.check_schema(spec)
+              validator(spec).validate(load(manifest))
+          PY
+      - name: Execute finite fixture tests
+        timeout-minutes: 15
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+          PYTHONWARNINGS: error
+        run: |
+          rm -f junit.xml
+          test -n "$TEST_COMMAND"
+          bash -e -o pipefail -c "$TEST_COMMAND"
+      - name: Count successful executed tests
+        env:
+          MINIMUM: ${{ inputs.tests-min }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,xml.etree.ElementTree as E
+          root=E.parse('junit.xml').getroot(); cases=list(root.iter('testcase'))
+          assert not any(e.tag in ('failure','error') or e.tag in ('testsuite','testsuites') and any(float(e.get(k,'0'))!=0 for k in ('failures','errors')) for e in root.iter()), 'failing report'
+          n=sum(e.find('skipped') is None for e in cases)
+          assert n>=int(float(os.environ['MINIMUM']))>0, 'zero tests or below minimum'
+          pathlib.Path(os.environ['GITHUB_WORKSPACE'],'ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ inputs.evidence-name }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+  ci:
+    if: always()
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          test "$POLICY" = success
+          test "$BUILD" = success
