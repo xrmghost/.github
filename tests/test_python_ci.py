@@ -76,7 +76,7 @@ class PythonCI(unittest.TestCase):
 
     def test_isolation_and_final_gate(self):
         text = '\n'.join(s.get('run', '') for s in WORKFLOW['jobs']['build']['steps'])
-        for gate in ('python -m venv', 'python -m build --wheel', "cwd=os.environ['RUNNER_TEMP']", 'shellcheck', 'ruff check', 'rm -f junit.xml'):
+        for gate in ('python -m venv', 'python -m build --wheel', "cwd=os.environ['RUNNER_TEMP']", 'shellcheck', "['ruff','check'", 'rm -f junit.xml'):
             self.assertIn(gate, text)
         test = next(s for s in WORKFLOW['jobs']['build']['steps'] if s.get('name') == 'Execute finite fixture tests')
         self.assertEqual(test['env']['PYTHONWARNINGS'], 'error')
@@ -84,3 +84,19 @@ class PythonCI(unittest.TestCase):
         for result in ('success', 'failure', 'cancelled', 'skipped'):
             p = subprocess.run(['bash', '-e', '-c', final], env=dict(self.env, POLICY='success', BUILD=result))
             self.assertEqual(p.returncode == 0, result == 'success')
+
+    def test_strict_lint_and_extensionless_shell(self):
+        for command in ('ruff', 'shellcheck'):
+            stub = self.root / command
+            stub.write_text('#!/bin/bash\nif test "${WARN:-}" = yes; then echo "warning: new diagnostic"; fi\nexit "${FAIL:-0}"\n')
+            stub.chmod(0o755)
+        (self.root / 'module.py').write_text('answer = 42\n')
+        (self.root / 'script').write_text('#!/usr/bin/env bash\necho 42\n')
+        subprocess.run(['git', 'add', 'module.py', 'script'], cwd=self.tmp.name, check=True)
+        self.step('Strict Python and shell lint')
+        self.step('Strict Python and shell lint', good=False, WARN='yes')
+        self.step('Strict Python and shell lint', good=False, FAIL='1')
+        # With no Python files, the extensionless shell still reaches ShellCheck.
+        subprocess.run(['git', 'rm', '-f', 'module.py'], cwd=self.tmp.name, check=True, capture_output=True)
+        (self.root / 'shellcheck').write_text('#!/bin/bash\nexit 1\n')
+        self.step('Strict Python and shell lint', good=False)

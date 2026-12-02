@@ -112,12 +112,18 @@ jobs:
           fi
       - name: Strict Python and shell lint
         run: |
-          ruff check --no-cache .
           python - <<'PY'
-          import pathlib,subprocess
+          import pathlib,re,subprocess
           files=subprocess.check_output(['git','ls-files','-z','--','.'],text=True).split('\0')
+          if any(pathlib.Path(f).suffix in ('.py','.pyi') for f in files):
+              result=subprocess.run(['ruff','check','--no-cache','.'],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              print(result.stdout,end='')
+              assert result.returncode==0 and not re.search(r'(?im)^\s*warning:',result.stdout), 'Ruff diagnostic'
+          else: print('Ruff not applicable: no tracked Python sources')
           for f in files:
-              if f and pathlib.Path(f).suffix in ('.sh','.bash'):
+              if not f: continue
+              with open(f,'rb') as source: first=source.readline(256)
+              if pathlib.Path(f).suffix in ('.sh','.bash') or re.match(rb'#!.*\b(?:bash|sh|dash|ksh)\b',first):
                   subprocess.run(['shellcheck','--severity=style','--external-sources',f],check=True)
           PY
       - name: Validate YAML and JSON manifests fail closed
