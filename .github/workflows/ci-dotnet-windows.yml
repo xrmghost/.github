@@ -13,7 +13,15 @@ on:
         type: string
         required: true
       cmake-source:
-        description: Optional native source directory; requires CTest tests for both architectures
+        description: Optional native source directory; requires CTest tests for every active architecture
+        type: string
+        default: ''
+      architectures:
+        description: Comma-separated nonempty subset of x86,x64 to build and test (default both)
+        type: string
+        default: x86,x64
+      cmake-args:
+        description: Optional newline-separated -D<NAME>=<VALUE> arguments forwarded to CMake configure; requires cmake-source
         type: string
         default: ''
       tests:
@@ -29,6 +37,7 @@ on:
         type: string
         default: '[]'
       tests-min:
+        description: Minimum executed tests required in every active lane (each architecture and framework, and native)
         type: number
         default: 1
       evidence-name:
@@ -51,6 +60,9 @@ jobs:
           MINIMUM: ${{ inputs.tests-min }}
           FRAMEWORKS: ${{ inputs.frameworks }}
           PATHS: ${{ inputs.paths }}
+          ARCHITECTURES: ${{ inputs.architectures }}
+          CMAKE_ARGS: ${{ inputs.cmake-args }}
+          CMAKE_SOURCE: ${{ inputs.cmake-source }}
         run: |
           python3 - <<'PY'
           import json,os,pathlib,re,yaml
@@ -60,6 +72,15 @@ jobs:
           fs=json.loads(os.environ['FRAMEWORKS'])
           assert isinstance(fs,list) and fs and len(fs)==len(set(fs)) and all(isinstance(f,str) and re.fullmatch(r'net[0-9][0-9a-z.\-]*',f) for f in fs), 'explicit target frameworks required'
           assert json.loads(os.environ['PATHS'])==[], 'path filtering is not supported: always validate'
+          archs=[a.strip() for a in os.environ['ARCHITECTURES'].split(',')]
+          assert archs and len(archs)==len(set(archs)) and set(archs)<={'x86','x64'}, 'architectures must be a nonempty subset of x86,x64'
+          reserved=re.compile(r'CMAKE_(C|CXX)_FLAGS.*|CMAKE_COMPILE_WARNING_AS_ERROR')
+          cmake_args=[l.strip() for l in os.environ['CMAKE_ARGS'].splitlines() if l.strip()]
+          assert not cmake_args or os.environ['CMAKE_SOURCE'], 'cmake-args requires cmake-source'
+          for a in cmake_args:
+              m=re.fullmatch(r'-D([A-Z0-9_]+)=([A-Za-z0-9_.,/+:\-]*)',a)
+              assert m, f'cmake-args accepts only -D<NAME>=<VALUE>: {a!r}'
+              assert not reserved.fullmatch(m.group(1)), f'cmake-args cannot override warning gates: {m.group(1)}'
           def pinned(node):
               if isinstance(node,dict):
                   for key,value in node.items():
@@ -114,6 +135,8 @@ jobs:
           PROJECT: ${{ inputs.project }}
           FRAMEWORKS: ${{ inputs.frameworks }}
           CMAKE_SOURCE: ${{ inputs.cmake-source }}
+          ARCHITECTURES: ${{ inputs.architectures }}
+          CMAKE_ARGS: ${{ inputs.cmake-args }}
         run: |
           $ErrorActionPreference = 'Stop'
           function Checked([string]$Command, [string[]]$Arguments) {
@@ -121,11 +144,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$Command failed: $LASTEXITCODE" }
           }
           $frameworks = @($env:FRAMEWORKS | ConvertFrom-Json)
-          foreach ($arch in @('x86','x64')) {
+          $architectures = @($env:ARCHITECTURES -split ',' | ForEach-Object { $_.Trim() })
+          if ($architectures.Count -eq 0 -or @($architectures | Where-Object { $_ -cnotin @('x86','x64') }).Count -ne 0 -or @($architectures | Select-Object -Unique).Count -ne $architectures.Count) { throw "invalid architectures: $env:ARCHITECTURES" }
+          $callerArgs = @($env:CMAKE_ARGS -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          foreach ($a in $callerArgs) { if ($a -cnotmatch '^-D[A-Z0-9_]+=[A-Za-z0-9_.,/+:\-]*$') { throw "invalid cmake argument: $a" } }
+          foreach ($arch in $architectures) {
             if ($env:CMAKE_SOURCE) {
               $native = Join-Path $env:RUNNER_TEMP "native-$arch"
               $generatorArch = if ($arch -eq 'x86') { 'Win32' } else { 'x64' }
-              Checked 'cmake' @('-S',$env:CMAKE_SOURCE,'-B',$native,'-A',$generatorArch,'-Werror=author','-Werror=deprecated','-DCMAKE_COMPILE_WARNING_AS_ERROR=ON','-DCMAKE_C_FLAGS=/W4 /WX','-DCMAKE_CXX_FLAGS=/W4 /WX')
+              Checked 'cmake' (@('-S',$env:CMAKE_SOURCE,'-B',$native,'-A',$generatorArch,'-Werror=author','-Werror=deprecated') + $callerArgs + @('-DCMAKE_COMPILE_WARNING_AS_ERROR=ON','-DCMAKE_C_FLAGS=/W4 /WX','-DCMAKE_CXX_FLAGS=/W4 /WX'))
               Checked 'cmake' @('--build',$native,'--config','Release','--','/warnAsError')
               Checked 'ctest' @('--test-dir',$native,'-C','Release','--no-tests=error','--output-on-failure','--output-junit',"$env:RUNNER_TEMP/native-$arch.xml")
             }
@@ -137,6 +164,7 @@ jobs:
       - name: Count successful executed tests in every lane
         shell: bash
         env:
+          ARCHITECTURES: ${{ inputs.architectures }}
           FRAMEWORKS: ${{ inputs.frameworks }}
           CMAKE_SOURCE: ${{ inputs.cmake-source }}
           MINIMUM: ${{ inputs.tests-min }}
@@ -144,7 +172,9 @@ jobs:
           python - <<'PY'
           import json,os,pathlib,xml.etree.ElementTree as E
           root=pathlib.Path(os.environ['RUNNER_TEMP']); lanes={}
-          for arch in ('x86','x64'):
+          archs=[a.strip() for a in os.environ['ARCHITECTURES'].split(',')]
+          minimum=int(float(os.environ['MINIMUM']))
+          for arch in archs:
               for framework in json.loads(os.environ['FRAMEWORKS']):
                   results=[e for p in (root/f'trx-{arch}-{framework}').glob('*.trx') for e in E.parse(p).iter() if e.tag.endswith('}UnitTestResult')]
                   assert not any(e.get('outcome') not in ('Passed','NotExecuted') for e in results), 'unsuccessful managed tests'
@@ -157,9 +187,10 @@ jobs:
                   n=sum(e.find('skipped') is None for e in cases)
                   assert n>0, f'zero executed native tests: {arch}'
                   lanes[f'{arch}/native']=n
+          low={k:v for k,v in lanes.items() if v<minimum}
+          assert not low, f'test count below minimum {minimum} in lane: {low}'
           n=sum(lanes.values())
-          assert n>=int(float(os.environ['MINIMUM'])), 'test count below minimum'
-          pathlib.Path('ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n,'lanes':lanes}))
+          pathlib.Path('ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n,'minimum_per_lane':minimum,'architectures':archs,'lanes':lanes}))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
