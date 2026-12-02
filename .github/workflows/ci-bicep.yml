@@ -1,0 +1,211 @@
+name: ci-bicep
+on:
+  workflow_call:
+    inputs:
+      files:
+        description: Explicit JSON array of Bicep entry points relative to the repository root
+        type: string
+        required: true
+      test-command:
+        description: Offline fixture tests; read BICEP_OUTPUT/index.json and produce junit.xml
+        type: string
+        required: true
+      bicep-version:
+        type: string
+        default: v0.34.44
+      azure-client-id:
+        type: string
+        default: ''
+      azure-tenant-id:
+        type: string
+        default: ''
+      azure-subscription-id:
+        type: string
+        default: ''
+      resource-group:
+        type: string
+        default: ''
+      what-if-template:
+        description: Must be one of files; never deployed
+        type: string
+        default: ''
+      parameters-file:
+        description: Optional ARM JSON parameters file for what-if
+        type: string
+        default: ''
+      tests:
+        type: string
+        default: real
+      warnings-as-errors:
+        type: boolean
+        default: true
+      fail-on-cancelled:
+        type: boolean
+        default: true
+      paths:
+        type: string
+        default: '[]'
+      tests-min:
+        type: number
+        default: 1
+      evidence-name:
+        type: string
+        default: ci-evidence
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    outputs:
+      what-if: ${{ steps.policy.outputs.what-if }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate caller gates and immutable references
+        id: policy
+        env:
+          TESTS: ${{ inputs.tests }}
+          WARNINGS: ${{ inputs.warnings-as-errors }}
+          CANCELLED: ${{ inputs.fail-on-cancelled }}
+          MINIMUM: ${{ inputs.tests-min }}
+          PATHS: ${{ inputs.paths }}
+          FILES: ${{ inputs.files }}
+          CLIENT: ${{ inputs.azure-client-id }}
+          TENANT: ${{ inputs.azure-tenant-id }}
+          SUBSCRIPTION: ${{ inputs.azure-subscription-id }}
+          GROUP: ${{ inputs.resource-group }}
+          TEMPLATE: ${{ inputs.what-if-template }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re,yaml
+          assert os.environ['TESTS']=='real', 'real offline tests are required'
+          assert os.environ['WARNINGS']==os.environ['CANCELLED']=='true', 'gates cannot be disabled'
+          assert float(os.environ['MINIMUM']).is_integer() and int(float(os.environ['MINIMUM']))>0
+          assert json.loads(os.environ['PATHS'])==[], 'path filtering is not supported: always validate'
+          files=json.loads(os.environ['FILES'])
+          assert isinstance(files,list) and files and len(files)==len(set(files))
+          for f in files:
+              p=pathlib.Path(f)
+              assert p.suffix=='.bicep' and p.is_file() and p.resolve().is_relative_to(pathlib.Path.cwd()), 'invalid Bicep entry point'
+          ids=[os.environ[k] for k in ('CLIENT','TENANT','SUBSCRIPTION')]
+          assert not any(ids) or all(ids), 'partial Azure identity is invalid'
+          enabled=all(ids)
+          if enabled:
+              assert os.environ['GROUP'] and os.environ['TEMPLATE'] in files, 'what-if group and validated entry point required'
+          else: print('what-if skipped: no Azure identity supplied; offline checks remain required')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out: out.write('what-if='+str(enabled).lower()+'\n')
+          def pinned(node):
+              if isinstance(node,dict):
+                  for key,value in node.items():
+                      if key=='uses':
+                          assert isinstance(value,str) and re.fullmatch(r'[^@]+@[0-9a-f]{40}',value), f'mobile or local uses forbidden: {value}'
+                      pinned(value)
+              elif isinstance(node,list):
+                  for value in node: pinned(value)
+          for p in pathlib.Path('.github/workflows').glob('*'):
+              if p.suffix in ('.yml','.yaml'): pinned(yaml.safe_load(p.read_text()))
+          PY
+  build:
+    needs: policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install pinned Bicep compiler on the runner
+        env:
+          VERSION: ${{ inputs.bicep-version }}
+        run: az bicep install --version "$VERSION"
+      - name: Lint and build with warnings as errors
+        env:
+          BICEP_OUTPUT: ${{ runner.temp }}/bicep-output
+          FILES: ${{ inputs.files }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re,subprocess
+          for p in pathlib.Path('.').rglob('bicepconfig.json'):
+              config=json.loads(p.read_text()); core=config.get('analyzers',{}).get('core',{})
+              assert core.get('enabled',True) is True, 'Bicep analyzer cannot be disabled'
+              assert all(rule.get('level','warning') in ('warning','error') for rule in core.get('rules',{}).values()), 'Bicep lint rules cannot be suppressed'
+          output=pathlib.Path(os.environ['BICEP_OUTPUT']); output.mkdir()
+          index={}
+          for i,f in enumerate(json.loads(os.environ['FILES'])):
+              dest=output/f'{i}.json'
+              # Build runs the core analyzer as well as type checking. Any diagnostic warning fails.
+              result=subprocess.run(['az','bicep','build','--file',f,'--outfile',str(dest)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              print(result.stdout,end='')
+              assert result.returncode==0, f'Bicep build failed: {f}'
+              assert not re.search(r'(?im)\bwarning\b',result.stdout), f'Bicep warning: {f}'
+              assert isinstance(json.loads(dest.read_text()),dict), 'missing compiled template'
+              index[f]=str(dest)
+          (output/'index.json').write_text(json.dumps(index))
+          PY
+      - name: Execute offline fixture tests
+        timeout-minutes: 15
+        env:
+          BICEP_OUTPUT: ${{ runner.temp }}/bicep-output
+          TEST_COMMAND: ${{ inputs.test-command }}
+          PYTHONWARNINGS: error
+        run: |
+          rm -f junit.xml
+          test -n "$TEST_COMMAND"
+          bash -e -o pipefail -c "$TEST_COMMAND"
+      - name: Count successful executed offline tests
+        env:
+          MINIMUM: ${{ inputs.tests-min }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,xml.etree.ElementTree as E
+          root=E.parse('junit.xml').getroot(); cases=list(root.iter('testcase'))
+          assert not any(e.tag in ('failure','error') or e.tag in ('testsuite','testsuites') and any(float(e.get(k,'0'))!=0 for k in ('failures','errors')) for e in root.iter()), 'failing report'
+          n=sum(e.find('skipped') is None for e in cases)
+          assert n>=int(float(os.environ['MINIMUM']))>0, 'zero tests or below minimum'
+          pathlib.Path('ci-evidence.json').write_text(json.dumps({'schema':'ci-evidence.v1','tests':n}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ inputs.evidence-name }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+  what-if:
+    needs: [policy, build]
+    if: needs.policy.outputs.what-if == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+      - name: Preview only (never deploy)
+        env:
+          VERSION: ${{ inputs.bicep-version }}
+          GROUP: ${{ inputs.resource-group }}
+          TEMPLATE: ${{ inputs.what-if-template }}
+          PARAMETERS: ${{ inputs.parameters-file }}
+        run: |
+          az bicep install --version "$VERSION"
+          args=(deployment group what-if --resource-group "$GROUP" --template-file "$TEMPLATE" --validation-level ProviderNoRbac --no-pretty-print)
+          if test -n "$PARAMETERS"; then args+=(--parameters "@$PARAMETERS"); fi
+          az "${args[@]}"
+  ci:
+    if: always()
+    needs: [policy, build, what-if]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          POLICY: ${{ needs.policy.result }}
+          BUILD: ${{ needs.build.result }}
+          PREVIEW: ${{ needs.what-if.result }}
+          EXPECTED: ${{ needs.policy.outputs.what-if }}
+        run: |
+          test "$POLICY" = success
+          test "$BUILD" = success
+          if test "$EXPECTED" = true; then
+            test "$PREVIEW" = success
+          else
+            echo 'what-if skipped: no Azure identity supplied'
+            test "$PREVIEW" = skipped
+          fi
